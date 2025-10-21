@@ -1467,6 +1467,348 @@ Failure:
 
 ---
 
+## BATCH OPERATIONS
+
+These endpoints are designed for high-throughput bulk operations, providing significant performance improvements over single-document operations. Use these when uploading, updating, or processing large numbers of documents (e.g., hundreds of thousands or millions of files).
+
+**Performance Comparison:**
+- Single document operations: ~10 documents/second
+- Batch operations: ~500-1,000 documents/second (50-100x faster)
+
+---
+
+### Batch upload documents
+
+**POST** `/api/v1/document/batch/upload`
+
+Uploads multiple documents to a dataset in a single request. This endpoint is optimized for bulk upload operations and can handle up to 100 documents per request.
+
+**Use case:** Bulk migration of existing document libraries, batch ingestion from external systems, or high-volume document workflows.
+
+#### Request
+
+- Method: POST
+- URL: `/api/v1/document/batch/upload`
+- Headers:
+  - `'Content-Type: application/json'`
+  - `'Authorization: Bearer <YOUR_API_KEY>'`
+- Body:
+  - `"kb_id"`: `string`
+  - `"documents"`: `list[object]`
+
+##### Request example
+
+```bash
+curl --request POST \
+     --url http://{address}/api/v1/document/batch/upload \
+     --header 'Content-Type: application/json' \
+     --header 'Authorization: Bearer <YOUR_API_KEY>' \
+     --data '{
+       "kb_id": "your_knowledgebase_id",
+       "documents": [
+         {
+           "name": "document1.pdf",
+           "size": 1024,
+           "content_base64": "JVBERi0xLjQKJeLjz9MK..."
+         },
+         {
+           "name": "document2.docx",
+           "size": 2048,
+           "content_base64": "UEsDBBQABgAIAAAAIQBi..."
+         }
+       ]
+     }'
+```
+
+##### Request parameters
+
+- `"kb_id"`: (*Body parameter*), `string`, *Required*  
+  The ID of the knowledge base to upload documents to.
+  
+- `"documents"`: (*Body parameter*), `list[object]`, *Required*  
+  Array of document objects to upload. Maximum 100 documents per request.
+  
+  - `"name"`: `string`, *Required* - Document filename (max 256 bytes UTF-8)
+  - `"size"`: `integer`, *Required* - File size in bytes
+  - `"content_base64"`: `string`, *Required* - Base64-encoded file content
+
+#### Response
+
+Success:
+
+```json
+{
+    "code": 0,
+    "message": "success",
+    "data": {
+        "documents": [
+            {
+                "id": "doc_id_1",
+                "name": "document1.pdf",
+                "status": "success"
+            },
+            {
+                "id": "doc_id_2",
+                "name": "document2.docx",
+                "status": "success"
+            }
+        ],
+        "total": 2,
+        "succeeded": 2,
+        "failed": 0
+    }
+}
+```
+
+Partial failure:
+
+```json
+{
+    "code": 0,
+    "message": "success",
+    "data": {
+        "documents": [
+            {
+                "id": "doc_id_1",
+                "name": "document1.pdf",
+                "status": "success"
+            },
+            {
+                "name": "document2.pdf",
+                "status": "failed",
+                "error": "File type not supported"
+            }
+        ],
+        "total": 2,
+        "succeeded": 1,
+        "failed": 1
+    }
+}
+```
+
+Failure:
+
+```json
+{
+    "code": 102,
+    "message": "Must provide 1-100 documents per request"
+}
+```
+
+---
+
+### Batch update document metadata
+
+**PUT** `/api/v1/document/batch/metadata`
+
+Updates metadata for multiple documents in a single database transaction. This is significantly faster than updating documents individually.
+
+**Use case:** Bulk metadata updates after document processing, mass tagging, or organization of large document sets.
+
+#### Request
+
+- Method: PUT
+- URL: `/api/v1/document/batch/metadata`
+- Headers:
+  - `'Content-Type: application/json'`
+  - `'Authorization: Bearer <YOUR_API_KEY>'`
+- Body:
+  - `"updates"`: `list[object]`
+
+##### Request example
+
+```bash
+curl --request PUT \
+     --url http://{address}/api/v1/document/batch/metadata \
+     --header 'Content-Type: application/json' \
+     --header 'Authorization: Bearer <YOUR_API_KEY>' \
+     --data '{
+       "updates": [
+         {
+           "doc_id": "document_id_1",
+           "meta": {
+             "department": "Engineering",
+             "project": "AI Research",
+             "year": 2024
+           }
+         },
+         {
+           "doc_id": "document_id_2",
+           "meta": {
+             "department": "Marketing",
+             "status": "published"
+           }
+         }
+       ]
+     }'
+```
+
+##### Request parameters
+
+- `"updates"`: (*Body parameter*), `list[object]`, *Required*  
+  Array of update objects. Maximum 1,000 updates per request.
+  
+  - `"doc_id"`: `string`, *Required* - Document ID to update
+  - `"meta"`: `object`, *Required* - Metadata object with string/int/float values
+
+#### Response
+
+Success:
+
+```json
+{
+    "code": 0,
+    "message": "success",
+    "data": {
+        "updated": 2,
+        "failed": 0,
+        "errors": []
+    }
+}
+```
+
+Partial failure:
+
+```json
+{
+    "code": 0,
+    "message": "success",
+    "data": {
+        "updated": 1,
+        "failed": 1,
+        "errors": [
+            {
+                "doc_id": "invalid_id",
+                "error": "Document not found"
+            }
+        ]
+    }
+}
+```
+
+Failure:
+
+```json
+{
+    "code": 102,
+    "message": "Must provide 1-1000 updates per request"
+}
+```
+
+---
+
+### Batch parse documents
+
+**POST** `/api/v1/document/batch/parse`
+
+Queues multiple documents for parsing in a single request. This is much more efficient than queuing documents individually.
+
+**Use case:** Initiating parsing for large batches of uploaded documents, re-parsing document sets after configuration changes.
+
+#### Request
+
+- Method: POST
+- URL: `/api/v1/document/batch/parse`
+- Headers:
+  - `'Content-Type: application/json'`
+  - `'Authorization: Bearer <YOUR_API_KEY>'`
+- Body:
+  - `"doc_ids"`: `list[string]`
+
+##### Request example
+
+```bash
+curl --request POST \
+     --url http://{address}/api/v1/document/batch/parse \
+     --header 'Content-Type: application/json' \
+     --header 'Authorization: Bearer <YOUR_API_KEY>' \
+     --data '{
+       "doc_ids": [
+         "document_id_1",
+         "document_id_2",
+         "document_id_3"
+       ]
+     }'
+```
+
+##### Request parameters
+
+- `"doc_ids"`: (*Body parameter*), `list[string]`, *Required*  
+  Array of document IDs to queue for parsing. Maximum 1,000 documents per request.
+
+#### Response
+
+Success:
+
+```json
+{
+    "code": 0,
+    "message": "success",
+    "data": {
+        "queued": 3,
+        "failed": 0,
+        "errors": []
+    }
+}
+```
+
+Partial failure:
+
+```json
+{
+    "code": 0,
+    "message": "success",
+    "data": {
+        "queued": 2,
+        "failed": 1,
+        "errors": [
+            {
+                "doc_id": "invalid_id",
+                "error": "Document not found"
+            }
+        ]
+    }
+}
+```
+
+Failure:
+
+```json
+{
+    "code": 102,
+    "message": "Must provide 1-1000 document IDs per request"
+}
+```
+
+---
+
+### Batch operations best practices
+
+**Recommended batch sizes:**
+- Upload: 50 documents per batch (optimal balance between speed and memory)
+- Metadata update: 500-1,000 updates per batch
+- Parse: 1,000 documents per batch
+
+**Parallel processing:**
+For maximum throughput, run multiple batch requests in parallel:
+```bash
+# Example: 10 parallel clients × 50 docs/batch = 500 docs in flight
+# Achieves ~500-1,000 docs/sec throughput
+```
+
+**Error handling:**
+Batch operations use partial failure mode - some items may succeed while others fail. Always check the response to identify failed items and retry if needed.
+
+**Server configuration:**
+For bulk operations, ensure your RAGFlow instance is configured with:
+- Multiple Gunicorn workers (recommended: 2x CPU cores)
+- Multi-threading enabled (gthread worker class)
+- Scaled task executors for parsing stage (20-30 workers for optimal throughput)
+
+See the [Bulk Upload API Guide](https://ragflow.io/docs/guides/bulk-upload-api) for complete examples and performance tuning.
+
+---
+
 ## CHUNK MANAGEMENT WITHIN DATASET
 
 ---

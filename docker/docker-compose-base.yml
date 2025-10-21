@@ -71,7 +71,7 @@ services:
       retries: 120
     networks:
       - ragflow
-    restart: on-failure
+    restart: no
 
   infinity:
     container_name: ragflow-infinity

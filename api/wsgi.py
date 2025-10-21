@@ -14,30 +14,49 @@
 #  limitations under the License.
 #
 
-# Gevent monkey patching - must be done before importing other modules
+#
+#  Copyright 2024 The InfiniFlow Authors. All Rights Reserved.
+#
+#  Licensed under the Apache License, Version 2.0 (the "License");
+#  you may not use this file except in compliance with the License.
+#  You may obtain a copy of the License at
+#
+#      http://www.apache.org/licenses/LICENSE-2.0
+#
+#  Unless required by applicable law or agreed to in writing, software
+#  distributed under the License is distributed on an "AS IS" BASIS,
+#  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+#  See the License for the specific language governing permissions and
+#  limitations under the License.
+#
+
+"""
+WSGI entry point for RAGFlow application.
+
+This module provides the WSGI application interface for production deployment
+with Gunicorn or other WSGI servers.
+
+IMPORTANT NOTES:
+1. Database initialization is handled by gunicorn.conf.py:on_starting() hook
+   to prevent deadlocks when multiple workers start simultaneously.
+2. Background tasks (update_progress) are started by gunicorn.conf.py:post_fork()
+   in only the first worker to avoid duplication.
+3. Do NOT use gevent worker class - it's incompatible with pymysql and asyncio.
+   Use 'gthread' worker class instead for multi-threading support.
+"""
+
 import os
-if os.environ.get('GUNICORN_WORKER_CLASS') == 'gevent':
-    from gevent import monkey
-    monkey.patch_all()
+import sys
+import logging
 
-    # Import gevent for greenlet spawning
-    import gevent
-    from gevent import spawn
-    USE_GEVENT = True
-else:
-    USE_GEVENT = False
-
-from api.utils.log_utils import initRootLogger
+from api.utils.log_utils import init_root_logger
 from plugin import GlobalPluginManager
 
 # Initialize logging first
-initRootLogger("ragflow_server")
+init_root_logger("ragflow_server")
 
-import logging
 import signal
 import threading
-import uuid
-from concurrent.futures import ThreadPoolExecutor
 
 from api import settings
 from api.apps import app
@@ -48,78 +67,51 @@ from api import utils
 from api.db.db_models import init_database_tables as init_web_db
 from api.db.init_data import init_web_data
 from api.versions import get_ragflow_version
-from api.utils import show_configs
 from rag.settings import print_rag_settings
-from rag.utils.redis_conn import RedisDistributedLock
 
-# Global variables for background tasks
-if USE_GEVENT:
-    stop_event = None
-    background_executor = None
-    background_greenlet = None
-else:
-    stop_event = threading.Event()
-    background_executor = None
-    background_greenlet = None
+# Global variables for standalone mode
+stop_event = threading.Event()
 
 RAGFLOW_DEBUGPY_LISTEN = int(os.environ.get('RAGFLOW_DEBUGPY_LISTEN', "0"))
 
 
-def update_progress():
-    """Background task to update document processing progress"""
-    lock_value = str(uuid.uuid4())
-    redis_lock = RedisDistributedLock("update_progress", lock_value=lock_value, timeout=60)
-    logging.info(f"update_progress lock_value: {lock_value}")
-
-    if USE_GEVENT:
-        # Use gevent sleep and loop for greenlet compatibility
-        while True:
-            try:
-                if redis_lock.acquire():
-                    DocumentService.update_progress()
-                    redis_lock.release()
-                gevent.sleep(6)  # Use gevent.sleep instead of stop_event.wait
-            except Exception:
-                logging.exception("update_progress exception")
-                redis_lock.release()
-                break
-    else:
-        # Traditional threading approach
-        while not stop_event.is_set():
-            try:
-                if redis_lock.acquire():
-                    DocumentService.update_progress()
-                    redis_lock.release()
-                stop_event.wait(6)
-            except Exception:
-                logging.exception("update_progress exception")
-            finally:
-                redis_lock.release()
-
-
 def signal_handler(sig, frame):
-    """Handle shutdown signals gracefully"""
+    """Handle shutdown signals gracefully (standalone mode only)"""
     logging.info("Received shutdown signal, stopping background tasks...")
-
-    if USE_GEVENT:
-        # Kill the background greenlet
-        global background_greenlet
-        if background_greenlet and not background_greenlet.dead:
-            background_greenlet.kill()
-    else:
-        # Traditional threading approach
-        stop_event.set()
-        if hasattr(background_executor, 'shutdown'):
-            background_executor.shutdown(wait=False)
-
+    stop_event.set()
     logging.info("Background tasks stopped")
-    exit(0)
+    sys.exit(0)
 
 
 def initialize_ragflow():
-    """Initialize RAGFlow application"""
-    global background_executor
-
+    """
+    Initialize RAGFlow application.
+    
+    When running with Gunicorn (preload_app=True), database initialization
+    is skipped here as it's handled by the on_starting() hook in gunicorn.conf.py
+    to prevent deadlocks from concurrent initialization by multiple workers.
+    """
+    # Check if we're running in Gunicorn worker
+    is_gunicorn_worker = 'gunicorn' in sys.modules
+    
+    if is_gunicorn_worker:
+        logging.info("Running in Gunicorn worker - skipping DB initialization")
+        logging.info("Database should be initialized via gunicorn.conf.py:on_starting hook")
+        
+        # Only basic initialization in worker
+        settings.init_settings()
+        RuntimeConfig.init_env()
+        RuntimeConfig.init_config(JOB_SERVER_HOST=settings.HOST_IP, HTTP_PORT=settings.HOST_PORT)
+        GlobalPluginManager.load_plugins()
+        
+        # Signal handlers only in workers
+        signal.signal(signal.SIGINT, signal_handler)
+        signal.signal(signal.SIGTERM, signal_handler)
+        
+        logging.info("RAGFlow worker initialized successfully")
+        return
+    
+    # Full initialization for standalone mode (python api/wsgi.py)
     logging.info(r"""
         ____   ___    ______ ______ __               
        / __ \ /   |  / ____// ____// /____  _      __
@@ -129,23 +121,24 @@ def initialize_ragflow():
 
     """)
     logging.info(f'RAGFlow version: {get_ragflow_version()}')
-    logging.info(f'project base: {utils.file_utils.get_project_base_directory()}')
 
-    show_configs()
     settings.init_settings()
     print_rag_settings()
 
     if RAGFLOW_DEBUGPY_LISTEN > 0:
         logging.info(f"debugpy listen on {RAGFLOW_DEBUGPY_LISTEN}")
-        import debugpy
-        debugpy.listen(("0.0.0.0", RAGFLOW_DEBUGPY_LISTEN))
+        try:
+            import debugpy
+            debugpy.listen(("0.0.0.0", RAGFLOW_DEBUGPY_LISTEN))
+        except ImportError:
+            logging.warning("debugpy not installed, skipping debug listener")
 
-    # Initialize database
+    # Initialize database (only in standalone mode)
+    logging.info("Initializing database...")
     init_web_db()
     init_web_data()
 
     # Initialize runtime config
-    RuntimeConfig.DEBUG = False  # Force production mode for WSGI
     RuntimeConfig.init_env()
     RuntimeConfig.init_config(JOB_SERVER_HOST=settings.HOST_IP, HTTP_PORT=settings.HOST_PORT)
 
@@ -156,19 +149,7 @@ def initialize_ragflow():
     signal.signal(signal.SIGINT, signal_handler)
     signal.signal(signal.SIGTERM, signal_handler)
 
-    # Start background progress update task
-    if USE_GEVENT:
-        # Use gevent spawn for greenlet-based execution
-        global background_greenlet
-        background_greenlet = spawn(update_progress)
-        logging.info("Started document progress update task in gevent mode")
-    else:
-        # Use thread pool for traditional threading
-        background_executor = ThreadPoolExecutor(max_workers=1)
-        background_executor.submit(update_progress)
-        logging.info("Started document progress update task in threading mode")
-
-    logging.info("RAGFlow WSGI application initialized successfully in production mode")
+    logging.info("RAGFlow WSGI application initialized successfully")
 
 
 # Initialize the application when module is imported
@@ -179,7 +160,14 @@ application = app
 
 if __name__ == '__main__':
     # This should not be used in production
-    logging.warning("Running WSGI module directly - this is not recommended for production")
+    logging.warning("=" * 80)
+    logging.warning("⚠️  DEVELOPMENT MODE WARNING ⚠️")
+    logging.warning("Running WSGI module directly is NOT recommended for production!")
+    logging.warning("")
+    logging.warning("For production deployment, use:")
+    logging.warning("  gunicorn -c conf/gunicorn.conf.py api.wsgi:application")
+    logging.warning("=" * 80)
+    
     from werkzeug.serving import run_simple
 
     run_simple(
